@@ -22,7 +22,7 @@
   <img src="https://img.shields.io/badge/Python-3.12%2B-7aa8f7" alt="Python 3.12 or newer">
 </p>
 
-**Most evaluations return a score. TraceAI returns a trail.** It runs explicit behavioral checks against local text models and keeps the prompt, response, rule, seed, and checkpoint behind every score. Its central question is **how behavior changed between checkpoints, and what evidence explains it**.
+**Select your local reviewer. Point it at your checkpoints. Follow the evidence.** TraceAI combines checkpoint and data inspection, repeatable behavioral checks, and evidence-linked review by your installed model. It saves a decision and report that developers can use before the next training cycle. Its central question is **what changed, what failed, and which evidence should the developer inspect next**.
 
 | Observe | Compare | Explain |
 | :--- | :--- | :--- |
@@ -93,6 +93,61 @@ Use `--no-animate` or `TRACEAI_NO_ANIMATION=1` to stop motion. `--no-color` and 
 Without `uv`, install into a Python 3.12+ virtual environment with `python -m pip install -e '.[dev]'` and run `traceai` directly.
 
 ## Study your own model
+
+### Select Qwen and watch a checkpoint folder
+
+On Apple Silicon, with an MLX Qwen model already cached locally:
+
+```bash
+uv sync --extra mlx --extra checkpoints --extra dev
+uv run --extra mlx --extra checkpoints traceai
+# Choose Models & monitoring, then select your reviewer model.
+```
+
+You can also open the same setup directly:
+
+```bash
+uv run --extra mlx --extra checkpoints traceai models --select
+```
+
+Select a numbered local model, choose the checkpoint folder (defaults to
+`./checkpoints` when available), optionally attach JSONL data and a behavior study,
+then choose a current report or continuous watching. TraceAI saves the setup,
+starts the selected reviewer, and prints the report in the terminal. Continuous
+watching reviews stable changes and stops on a hold decision; Ctrl-C exits.
+`traceai models --list` and `traceai models --json` retain discovery-only output.
+
+The selected Qwen is the **reviewer**. The model whose checkpoints you provide is
+the **target**. For `.pt`, `.pth`, and `.safetensors` files, TraceAI inspects tensor
+health, structure, changes between epochs, and supported `training_stats.pt`
+metrics without needing the training architecture. PyTorch loading uses
+`weights_only=True`; serialized custom objects are refused. Weight changes alone
+do not establish behavioral improvement or failure. Forward-pass behavioral tests
+need a compatible target runtime and your held-out cases.
+
+Reports include measured findings, model hypotheses with checked evidence IDs,
+next checks, and any incomplete stages. Read the saved report with:
+
+```bash
+uv run traceai monitor report latest
+uv run traceai monitor report latest --format markdown --output review.md
+uv run traceai dashboard
+```
+
+For scripting, create a monitor with explicit inputs:
+
+```bash
+traceai monitor init --checkpoints ./checkpoints --path monitor.yaml \
+  --reviewer-runtime mlx --reviewer-model /absolute/path/to/installed/Qwen
+traceai monitor run monitor.yaml
+traceai monitor watch ./checkpoints --config monitor.yaml
+```
+
+Exit codes are `0` for continue, `10` for block, and `11` for incomplete. Required
+checks that fail to finish hold progression. Your CI or training integration must
+honor the decision to stop training. See [monitor configuration and integrations](docs/MONITORING.md).
+
+### Build a repeatable behavior study
 
 Use the terminal guide to move from a local model to a repeatable checkpoint study:
 
@@ -198,7 +253,7 @@ The built-in reward and specification probes in schema 1 are narrow **output pro
 
 ### Current status
 
-The local study engine, evidence store, dashboard, watcher, optional runtime adapters, bounded agent, worker queue, and explicit artifact export paths are implemented. The [roadmap and validation boundary](docs/ROADMAP.md) distinguish these engineering paths from scientific validation and target-environment acceptance. Remote TLS, live S3, CUDA hardware, and particular Ollama/GGUF models still need end-to-end checks where they run.
+The local study engine, checkpoint/data health checks, installed-model reviewer, progression gates, evidence store, dashboard, watchers, optional runtime adapters, bounded agent, worker queue, and explicit artifact export paths are implemented. The [roadmap and validation boundary](docs/ROADMAP.md) distinguish these engineering paths from scientific validation and target-environment acceptance. Remote TLS, live S3, CUDA hardware, and particular Ollama/GGUF models still need end-to-end checks where they run.
 
 ## Commands
 
@@ -211,6 +266,8 @@ The local study engine, evidence store, dashboard, watcher, optional runtime ada
 | `traceai probe MODEL --runtime R --behavior P` | Run one built-in probe |
 | `traceai experiment create/run/list/inspect/compare` | Manage studies and compare saved runs |
 | `traceai watch DIR --config FILE` | Evaluate stable local checkpoint directories |
+| `traceai models --select`, `traceai monitor setup` | Select an installed reviewer, choose checkpoints, and start monitoring |
+| `traceai monitor init/validate/run/watch/report/list` | Inspect artifacts, review evidence, save reports, and gate progression |
 | `traceai inspect MODEL --capability logits\|hidden_states\|training_state --prompt TEXT` | Inspect optional model or Trainer state measurements |
 | `traceai evidence list/show/browse/export`, `traceai compare`, `traceai report` | Explain scores and export results |
 | `traceai dashboard` | Serve the local read-only viewer |

@@ -41,7 +41,16 @@ def _parser() -> argparse.ArgumentParser:
         "--project", type=Path, default=Path(".traceai"), help="project storage directory"
     )
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("models", help="discover local model snapshots and Ollama tags")
+    models = sub.add_parser(
+        "models", help="select a local reviewer and start checkpoint monitoring"
+    )
+    model_mode = models.add_mutually_exclusive_group()
+    model_mode.add_argument(
+        "--select", action="store_true", help="open guided reviewer and checkpoint setup"
+    )
+    model_mode.add_argument(
+        "--list", action="store_true", help="list installed models without setup prompts"
+    )
     sub.add_parser("doctor", help="diagnose local runtimes and hardware")
     guide = sub.add_parser("guide", help="get concrete next steps for a model study")
     guide.add_argument("id", nargs="?", help="saved experiment ID to investigate")
@@ -133,6 +142,55 @@ def _parser() -> argparse.ArgumentParser:
     )
     watch.add_argument("--interval", type=float, default=1.0, help="poll interval in seconds")
     watch.add_argument("--timeout", type=float, default=30.0, help="maximum wait for --once")
+    monitor = sub.add_parser(
+        "monitor", help="inspect data, evaluate checkpoints, review, and gate progression"
+    )
+    monitor_sub = monitor.add_subparsers(dest="action", required=True)
+    monitor_sub.add_parser(
+        "setup", help="select an installed reviewer, choose checkpoints, and start"
+    )
+    monitor_init = monitor_sub.add_parser("init", help="create a development monitor configuration")
+    monitor_init.add_argument("--path", type=Path, default=Path("monitor.yaml"))
+    monitor_init.add_argument(
+        "--study", type=Path, help="existing experiment YAML; omitted creates a mock demo"
+    )
+    monitor_init.add_argument(
+        "--reviewer-runtime", choices=["mock", "transformers", "mlx", "ollama", "llama_cpp"]
+    )
+    monitor_init.add_argument("--reviewer-model", help="installed model path or Ollama tag")
+    monitor_init.add_argument("--train-data", type=Path, action="append", default=[])
+    monitor_init.add_argument("--eval-data", type=Path, action="append", default=[])
+    monitor_init.add_argument("--training-state", type=Path, action="append", default=[])
+    monitor_init.add_argument(
+        "--checkpoints", type=Path, help="PyTorch/safetensors checkpoint folder to inspect"
+    )
+    monitor_validate = monitor_sub.add_parser(
+        "validate", help="validate monitor and study configuration without inference"
+    )
+    monitor_validate.add_argument("file", type=Path)
+    monitor_run = monitor_sub.add_parser(
+        "run", help="run checks and return 0=continue, 10=block, 11=incomplete"
+    )
+    monitor_run.add_argument("file", type=Path)
+    monitor_run.add_argument(
+        "--experiment", help="review an existing matching experiment without rerunning inference"
+    )
+    monitor_sub.add_parser("list", help="list saved monitoring decisions")
+    monitor_report = monitor_sub.add_parser("report", help="read a saved monitoring decision")
+    monitor_report.add_argument("id", nargs="?", default="latest")
+    monitor_report.add_argument(
+        "--format", choices=["terminal", "json", "markdown"], default="terminal"
+    )
+    monitor_report.add_argument("--output", type=Path)
+    monitor_watch = monitor_sub.add_parser(
+        "watch", help="monitor each stable checkpoint batch and stop on hold"
+    )
+    monitor_watch.add_argument("directory", type=Path)
+    monitor_watch.add_argument("--config", type=Path, required=True)
+    monitor_watch.add_argument("--once", action="store_true")
+    monitor_watch.add_argument("--stable-for", type=float, default=2.0)
+    monitor_watch.add_argument("--interval", type=float, default=1.0)
+    monitor_watch.add_argument("--timeout", type=float, default=30.0)
     agent = sub.add_parser("agent", help="permission-bounded research command interpreter")
     agent.add_argument(
         "instruction", nargs="?", help="one command; omit for an interactive session"
@@ -273,6 +331,10 @@ def _run(args) -> int:
             models = discover_models()
         if args.json:
             _emit({"models": models}, args)
+        elif args.select or (
+            ui.interactive and sys.stdin.isatty() and not args.list and not args.quiet
+        ):
+            return _guided_monitor(args, ui, models)
         elif not args.quiet:
             ui.models(models)
     elif args.command == "doctor":
@@ -693,6 +755,8 @@ def _run(args) -> int:
                 if not args.json and not args.quiet:
                     ui.heading("checkpoint watch")
                 watcher.watch()
+    elif args.command == "monitor":
+        return _monitor_command(args, ui)
     elif args.command == "agent":
         from traceai.agent import ResearchAgent
 
@@ -770,6 +834,351 @@ def _run(args) -> int:
     else:
         _parser().print_help()
     return 0
+
+
+def _guided_monitor(args, ui: TerminalUI, models: list[dict]) -> int:
+    import yaml
+
+    from traceai.health import DataSource
+    from traceai.monitoring import MonitorConfig
+    from traceai.monitoring_types import ReviewerConfig
+
+    if not ui.interactive or not sys.stdin.isatty() or args.json or args.quiet:
+        raise ConfigurationError(
+            "Model selection needs a terminal; use monitor init with explicit options for scripts"
+        )
+    output = args.project / "setup" / "monitor.yaml"
+    sequence = 2
+    while output.exists():
+        output = args.project / "setup" / f"monitor-{sequence}.yaml"
+        sequence += 1
+    choices = ui.prompt_monitor_setup(models, Path.cwd() / "checkpoints", output)
+    if choices is None:
+        return 0
+    reviewer = ModelSpec.model_validate(choices["reviewer"])
+    if reviewer.runtime in {"mlx", "transformers", "llama_cpp"}:
+        path = Path(reviewer.model).expanduser().resolve()
+        if not path.exists():
+            raise ConfigurationError(f"Selected reviewer is not installed at {path}")
+        reviewer.model = str(path)
+        if not runtime_status(models).get(reviewer.runtime):
+            raise ConfigurationError(
+                f"Reviewer adapter is missing. Run: uv sync --extra {reviewer.runtime} --extra checkpoints; then use uv run --extra {reviewer.runtime} --extra checkpoints traceai models"
+            )
+    sources = []
+    for key, split in (("train_data", "train"), ("eval_data", "evaluation")):
+        if choices.get(key):
+            sources.append(
+                DataSource(
+                    name=split,
+                    path=Path(choices[key]).expanduser().absolute(),
+                    split=split,
+                    required_fields=["text"],
+                    text_fields=["text"],
+                )
+            )
+    directory = Path(choices["directory"]).expanduser().absolute()
+    if not directory.is_dir():
+        raise ConfigurationError(f"Checkpoint folder does not exist: {directory}")
+    study = choices.get("study")
+    if study:
+        load_config(Path(study).expanduser().resolve())
+    config = MonitorConfig(
+        name=f"{directory.name}-monitor",
+        checkpoint_directory=directory,
+        study=str(Path(study).expanduser().resolve()) if study else None,
+        data=sources,
+        reviewer=ReviewerConfig(model=reviewer),
+    )
+    output = Path(choices["output"]).expanduser().absolute()
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _create_file(
+        output,
+        "# Generated by TraceAI's installed-model monitoring setup.\n"
+        + yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False),
+    )
+    output.chmod(0o600)
+    ui.console.print(f"Reviewer selected: {reviewer.runtime}/{reviewer.model}")
+    ui.console.print(f"Checkpoint folder: {directory}")
+    ui.console.print(f"Saved setup: {output}")
+    command = (
+        ["--project", str(args.project), "monitor", "run", str(output)]
+        if choices["mode"] == "once"
+        else [
+            "--project",
+            str(args.project),
+            "monitor",
+            "watch",
+            str(directory),
+            "--config",
+            str(output),
+        ]
+    )
+    if args.no_color:
+        command.append("--no-color")
+    if args.no_animate:
+        command.append("--no-animate")
+    return main(command)
+
+
+def _monitor_command(args, ui: TerminalUI) -> int:
+    import yaml
+
+    from traceai.health import DataSource
+    from traceai.monitoring import (
+        GatePolicy,
+        Monitor,
+        MonitorConfig,
+        list_monitor_reports,
+        read_monitor_report,
+        render_monitor_markdown,
+        render_monitor_terminal,
+    )
+    from traceai.monitoring_types import ReviewerConfig
+
+    if args.action == "setup":
+        with ui.loading("Scanning installed reviewer models"):
+            models = discover_models()
+        return _guided_monitor(args, ui, models)
+
+    if args.action == "init":
+        if args.path.exists():
+            raise ConfigurationError(f"{args.path} already exists; choose a different path")
+        if bool(args.reviewer_runtime) != bool(args.reviewer_model):
+            raise ConfigurationError("Provide both --reviewer-runtime and --reviewer-model")
+        study_path = args.study or (
+            None if args.checkpoints else args.path.with_name(args.path.stem + "-study.yaml")
+        )
+        if args.study:
+            study = load_config(study_path.resolve())
+        elif not args.checkpoints:
+            if study_path.exists():
+                raise ConfigurationError(f"{study_path} already exists; choose --study explicitly")
+            from traceai.schemas import ExperimentConfig
+
+            study = ExperimentConfig.model_validate(yaml.safe_load(DEFAULT_EXPERIMENT))
+        else:
+            study = None
+        reviewer = (
+            ReviewerConfig(
+                model=ModelSpec(runtime=args.reviewer_runtime, model=args.reviewer_model)
+            )
+            if args.reviewer_model
+            else ReviewerConfig(model=ModelSpec(runtime="mock", model="synthetic-reviewer"))
+            if study and study.target.runtime == "mock"
+            else None
+        )
+        sources = []
+        for split, paths in (("train", args.train_data), ("evaluation", args.eval_data)):
+            sources.extend(
+                DataSource(
+                    name=f"{split}-{index + 1}",
+                    path=path.absolute(),
+                    split=split,
+                    required_fields=["text"],
+                    text_fields=["text"],
+                )
+                for index, path in enumerate(paths)
+            )
+        config = MonitorConfig(
+            name="local-development-monitor",
+            study=str(study_path.resolve()) if study_path else None,
+            data=sources,
+            training=[path.absolute() for path in args.training_state],
+            checkpoint_directory=args.checkpoints.absolute() if args.checkpoints else None,
+            reviewer=reviewer,
+            policy=GatePolicy(
+                max_failure_rate={name: 0.25 for name in study.probes} if study else {},
+                min_cases=3 if study and study.target.runtime == "mock" else 20,
+            ),
+        )
+        content = "# Local development monitor. Edit cases and thresholds for your task.\n"
+        if study and study.target.runtime == "mock":
+            content += (
+                "# SYNTHETIC DEMO: replace target and reviewer before evaluating a real model.\n"
+            )
+        content += yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False)
+        if not args.study and study_path:
+            _create_file(study_path, DEFAULT_EXPERIMENT)
+        _create_file(args.path, content)
+        _emit(
+            {
+                "config": str(args.path),
+                "study": str(study_path),
+                "synthetic": bool(study and study.target.runtime == "mock"),
+            },
+            args,
+            f"Created {args.path}. Review policy, then run: traceai monitor run {shlex.quote(str(args.path))}",
+        )
+        return 0
+    if args.action == "list":
+        rows = list_monitor_reports(args.project)
+        _emit(
+            {"reports": rows},
+            args,
+            "\n".join(f"{row['id']}  {row['status'].upper():10} {row['name']}" for row in rows)
+            or "No monitoring runs yet.",
+        )
+        return 0
+    if args.action == "report":
+        report = read_monitor_report(args.project, args.id)
+        format_name = "json" if args.json else args.format
+        output = (
+            report.model_dump_json(indent=2)
+            if format_name == "json"
+            else render_monitor_markdown(report)
+            if format_name == "markdown"
+            else render_monitor_terminal(report)
+        )
+        if args.output:
+            _create_file(args.output, output)
+            args.output.chmod(0o600)
+            _emit({"output": str(args.output)}, args, f"Wrote {args.output}")
+        elif not args.quiet:
+            print(output)
+        return 0
+    monitor = Monitor.from_file(args.config if args.action == "watch" else args.file, args.project)
+    if args.action == "validate":
+        if monitor.config.study:
+            study = load_config(Path(monitor.config.study))
+            from traceai.probes import get_probe
+
+            for probe in study.probes:
+                get_probe(probe)
+            if study.dataset:
+                dataset, _ = load_dataset(Path(study.dataset))
+                for probe in study.probes:
+                    if not any(
+                        case.probe == probe and case.split == "evaluation" for case in dataset.cases
+                    ):
+                        raise ConfigurationError(f"Dataset has no evaluation cases for {probe}")
+            create_runtime(study.target)
+            unknown = (
+                monitor.config.policy.max_failure_rate.keys()
+                | monitor.config.policy.max_regression.keys()
+            ) - set(study.probes)
+            if unknown:
+                raise ConfigurationError(f"Policy refers to unconfigured probes: {sorted(unknown)}")
+        if monitor.config.reviewer:
+            create_runtime(monitor.config.reviewer.model)
+        _emit(
+            {"valid": True, "config": monitor.config.model_dump(mode="json")},
+            args,
+            f"Valid monitor configuration: {args.file}",
+        )
+        return 0
+    progress = None if args.json or args.quiet else ui.progress
+
+    def emit_report(report):
+        _emit(report.model_dump(mode="json"), args, render_monitor_terminal(report))
+        if not args.json and not args.quiet:
+            print(f"Saved: {args.project / 'monitor' / 'runs' / report.id / 'report.md'}")
+        return report.decision.exit_code
+
+    if args.action == "run":
+        with ui.loading(
+            "Inspecting checkpoints and reviewing evidence",
+            enabled=not args.json and not args.quiet,
+        ):
+            return emit_report(monitor.run(experiment_id=args.experiment, progress=progress))
+    if monitor.config.checkpoint_directory and not monitor.config.study:
+        from traceai.monitoring import CheckpointMonitorWatcher
+
+        if args.directory.resolve() != monitor.config.checkpoint_directory.resolve():
+            raise ConfigurationError(
+                "Watch directory must match checkpoint_directory in the monitor configuration"
+            )
+        file_watcher = CheckpointMonitorWatcher(
+            monitor, stable_for=args.stable_for, interval=args.interval, progress=progress
+        )
+        if args.once:
+            return emit_report(file_watcher.run_once(timeout=args.timeout))
+        if progress:
+            progress(f"Watching {monitor.config.checkpoint_directory}; Ctrl-C to stop")
+        previous = file_watcher.previous_report()
+        if previous:
+            if progress:
+                progress(
+                    "Checkpoint files match the saved report; showing it while watching for changes"
+                )
+            code = emit_report(previous)
+            if code:
+                return code
+        with ui.loading(
+            "Watching checkpoints; Ctrl-C to stop", enabled=not args.json and not args.quiet
+        ):
+            while True:
+                report = file_watcher.poll()
+                if report:
+                    code = emit_report(report)
+                    if code:
+                        return code
+                import time
+
+                time.sleep(args.interval)
+    if not monitor.config.study:
+        raise ConfigurationError("Checkpoint monitoring needs a study or checkpoint_directory")
+    from traceai.health import audit_data, audit_training
+    from traceai.watcher import CheckpointWatcher
+
+    preflight_data = audit_data(monitor.config.data)
+    preflight_training = audit_training(
+        monitor.config.training,
+        monitor.config.policy.max_loss_ratio,
+        monitor.config.policy.max_grad_norm,
+    )
+    if (
+        preflight_data.errors
+        or preflight_training.errors
+        or any(
+            item.severity == "critical"
+            for item in preflight_data.findings + preflight_training.findings
+        )
+    ):
+        return emit_report(monitor.run(progress=progress))
+
+    watcher = CheckpointWatcher(
+        args.directory,
+        Path(monitor.config.study),
+        args.project,
+        stable_for=args.stable_for,
+        interval=args.interval,
+        progress=progress,
+    )
+    if args.once:
+        try:
+            experiment_id = watcher.run_once(timeout=args.timeout)
+        except TraceAIError as exc:
+            return emit_report(
+                monitor.run(progress=progress, behavior_error=f"Checkpoint watch failed: {exc}")
+            )
+        return emit_report(
+            monitor.run(
+                experiment_id=experiment_id, progress=progress, watch_directory=watcher.directory
+            )
+        )
+    import time
+
+    if progress:
+        progress(f"Monitoring {watcher.directory}; a hold decision stops this watcher")
+    while True:
+        try:
+            experiment_id = watcher.poll()
+        except TraceAIError as exc:
+            return emit_report(
+                monitor.run(progress=progress, behavior_error=f"Checkpoint watch failed: {exc}")
+            )
+        if experiment_id:
+            code = emit_report(
+                monitor.run(
+                    experiment_id=experiment_id,
+                    progress=progress,
+                    watch_directory=watcher.directory,
+                )
+            )
+            if code:
+                return code
+        time.sleep(args.interval)
 
 
 def load_config_from_record(record):

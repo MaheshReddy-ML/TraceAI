@@ -1,5 +1,22 @@
 # Architecture
 
+Development monitoring is implemented separately from deterministic behavioral
+scoring. `health.py` audits declared JSONL data and saved Trainer metrics;
+`checkpoint_health.py` inspects stable PyTorch/safetensors files without loading a
+training architecture. `reviewer.py` supplies bounded evidence to an installed
+local language model and validates its JSON findings and evidence references.
+`monitoring.py` combines these stages, checks artifact identity after review,
+applies the developer's policy, and atomically publishes private JSON/Markdown
+reports and a local event log. `integrations.py` lets a training loop honor fresh,
+matching decisions and refuses decisions whose inspected artifacts changed.
+
+The terminal Models path creates this configuration and starts the monitor.
+File watching supports a folder containing checkpoint files directly; behavior
+watching uses a separately configured target runtime and held-out cases. The
+reviewer never executes tools, modifies weights, or changes deterministic probe
+scores. Its hypotheses remain advisory unless the selected policy explicitly
+blocks on critical reviewer findings. See [monitoring](docs/MONITORING.md).
+
 TraceAI 0.2 keeps a local experiment engine behind the CLI and Python API:
 
 ```text

@@ -46,7 +46,7 @@ THEME = {
 }
 
 MENU_ITEMS = (
-    ("Find models", "Cached snapshots and installed Ollama tags"),
+    ("Models & monitoring", "Choose a local reviewer and monitor checkpoints"),
     ("Check system", "Runtime and hardware readiness"),
     ("Past studies", "Inspect saved experiments"),
     ("Study my model", "Build a checkpoint study"),
@@ -364,6 +364,164 @@ class TerminalUI:
             "device": device,
         }
 
+    def prompt_monitor_setup(
+        self, models: list[dict], default_directory: Path, default_config: Path
+    ) -> dict | None:
+        """Choose an installed reviewer and artifact inputs without writing YAML."""
+        from traceai.runtimes import create_runtime, runtime_status
+        from traceai.schemas import ModelSpec
+
+        if not self.interactive or not sys.stdin.isatty():
+            raise ConfigurationError(
+                "Monitoring setup needs an interactive terminal; use monitor init with explicit options for scripts"
+            )
+        self.models(models)
+        self.heading("development monitor setup")
+        self.console.print(
+            "Choose the reviewer: a capable installed language model that reads evidence.\n"
+            "Your training target and checkpoint files are separate from this reviewer.\n"
+            "TraceAI writes the setup for you. Enter Q at any prompt to cancel."
+        )
+        available = runtime_status(models)
+        recommended = next(
+            (
+                index
+                for index, item in enumerate(models, 1)
+                if item["runtime"] == "mlx"
+                and "qwen" in item["model"].lower()
+                and re.search(r"(?:^|[-_/])4b(?:[-_/]|$)", item["model"].lower())
+                and available.get("mlx")
+            ),
+            next(
+                (index for index, item in enumerate(models, 1) if available.get(item["runtime"])),
+                1 if models else None,
+            ),
+        )
+
+        class CancelSetup(Exception):
+            pass
+
+        def ask(prompt: str) -> str:
+            try:
+                value = self.console.input(prompt).strip()
+            except (EOFError, KeyboardInterrupt) as exc:
+                raise CancelSetup from exc
+            if value.lower() in {"q", "quit", "cancel"}:
+                raise CancelSetup
+            return value
+
+        def optional_file(prompt: str) -> Path | None:
+            value = ask(prompt)
+            if not value:
+                return None
+            path = Path(value).expanduser().absolute()
+            if not path.is_file():
+                raise ConfigurationError(f"Input file does not exist: {path}")
+            return path
+
+        try:
+            default = f" ({recommended})" if recommended is not None else ""
+            if recommended is not None:
+                item = models[recommended - 1]
+                self.console.print(
+                    f"Default reviewer: {recommended} · {item['model']} · {item['runtime']}"
+                )
+            selected = ask(f"Reviewer number, or M for a custom path/tag{default}  › ")
+            if not selected:
+                selected = str(recommended) if recommended is not None else "m"
+            if selected.isdigit() and 1 <= int(selected) <= len(models):
+                item = models[int(selected) - 1]
+                runtime = item["runtime"]
+                reviewer = {
+                    "runtime": runtime,
+                    "model": item["model"] if runtime == "ollama" else item["path"],
+                }
+                if runtime == "ollama":
+                    reviewer["endpoint"] = item.get("endpoint") or item["path"]
+            elif selected.lower() in {"m", "manual", "custom"}:
+                runtime = ask(
+                    "Reviewer runtime [mlx / transformers / llama_cpp / ollama]  › "
+                ).lower()
+                if runtime not in {"mlx", "transformers", "llama_cpp", "ollama"}:
+                    raise ConfigurationError("Choose mlx, transformers, llama_cpp, or ollama")
+                model = ask("Installed reviewer model path or Ollama tag  › ")
+                if not model:
+                    raise ConfigurationError("An installed reviewer model path or tag is required")
+                reviewer = {"runtime": runtime, "model": model}
+                if runtime == "ollama":
+                    endpoint = os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434"
+                    reviewer["endpoint"] = (
+                        ask(f"Local Ollama endpoint ({endpoint})  › ") or endpoint
+                    )
+            else:
+                raise ConfigurationError("Choose a listed reviewer number or M for a custom model")
+            if runtime in {"mlx", "transformers", "llama_cpp"}:
+                model_path = Path(reviewer["model"]).expanduser().resolve()
+                if runtime == "llama_cpp":
+                    valid = model_path.is_file() and model_path.suffix.lower() == ".gguf"
+                else:
+                    valid = model_path.is_dir() and (model_path / "config.json").is_file()
+                if not valid:
+                    expected = (
+                        ".gguf file"
+                        if runtime == "llama_cpp"
+                        else "model directory containing config.json"
+                    )
+                    raise ConfigurationError(
+                        f"The reviewer needs an installed {expected}: {model_path}. Select your language model here; choose training checkpoints in the next step."
+                    )
+                reviewer["model"] = str(model_path)
+                if not available.get(runtime):
+                    raise ConfigurationError(
+                        f"The {runtime} reviewer adapter is missing. Run: uv sync --extra {runtime} --extra checkpoints; then restart with uv run --extra {runtime} --extra checkpoints traceai models"
+                    )
+            create_runtime(ModelSpec.model_validate(reviewer))
+            directory_text = ask(f"Training checkpoint folder ({default_directory})  › ")
+            directory = (
+                Path(directory_text).expanduser().absolute()
+                if directory_text
+                else default_directory.expanduser().absolute()
+            )
+            if not directory.is_dir():
+                raise ConfigurationError(
+                    f"Checkpoint folder does not exist: {directory}. Choose the folder containing your saved training checkpoints."
+                )
+            train_data = optional_file("Training data JSONL (Enter to skip)  › ")
+            eval_data = optional_file("Evaluation data JSONL (Enter to skip)  › ")
+            study = optional_file("Existing behavior study YAML (Enter to skip)  › ")
+            output_text = ask(f"Save generated setup ({default_config})  › ")
+            output = (
+                Path(output_text).expanduser().resolve()
+                if output_text
+                else default_config.expanduser().resolve()
+            )
+            if output.exists():
+                raise ConfigurationError(f"{output} already exists; choose a new setup path")
+            mode_text = ask("Mode [W watch checkpoint changes / O run once] (watch)  › ").lower()
+            if mode_text in {"", "w", "watch"}:
+                mode = "watch"
+            elif mode_text in {"o", "once"}:
+                mode = "once"
+            else:
+                raise ConfigurationError("Choose W to watch checkpoint changes or O to run once")
+            self.console.print(
+                f"Reviewer: {reviewer['runtime']}/{reviewer['model']}\n"
+                f"Training artifacts: {directory}\n"
+                f"Mode: {mode}. Reports retain the checks and reviewer evidence; a hold stops progression only when your integration honors it."
+            )
+            return {
+                "reviewer": reviewer,
+                "directory": directory,
+                "train_data": train_data,
+                "eval_data": eval_data,
+                "study": study,
+                "output": output,
+                "mode": mode,
+            }
+        except CancelSetup:
+            self.console.print("Monitoring setup cancelled. No setup was written.")
+            return None
+
     def study_created(self, path: Path, config, project: Path) -> None:
         command_prefix = ["traceai"]
         if project != Path(".traceai"):
@@ -444,14 +602,16 @@ class TerminalUI:
             self.console.print(f"{len(models)} local model(s) discovered.")
             return
         table = Table(box=box.SIMPLE_HEAVY, header_style=THEME["heading"], expand=False)
+        table.add_column("#", style=THEME["trace"])
         table.add_column("MODEL", overflow="fold")
         table.add_column("RUNTIME")
         table.add_column("WEIGHTS", justify="right")
         table.add_column("STATUS")
-        for model in models:
+        for index, model in enumerate(models, 1):
             size = model.get("size_bytes")
             display_size = f"{size / (1024**3):.1f} GiB" if size is not None else "—"
             table.add_row(
+                str(index),
                 model["model"],
                 model["runtime"].upper(),
                 display_size,
@@ -459,9 +619,9 @@ class TerminalUI:
             )
         self.console.print(table)
         self.console.print(
-            f"{len(models)} local model(s) discovered. Use the path from --json in an experiment."
+            f"{len(models)} local model(s) discovered. --json includes installed model paths."
         )
-        self.console.print(Text("Next: traceai init --guided", style=THEME["trace"]))
+        self.console.print(Text("Guided monitoring: traceai models --select", style=THEME["trace"]))
 
     def doctor(self, data: dict) -> None:
         self.heading("system check")

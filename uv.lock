@@ -1298,6 +1298,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+checkpoints = [
+    { name = "safetensors" },
+    { name = "torch" },
+]
 dev = [
     { name = "pytest" },
     { name = "ruff" },
@@ -1330,10 +1334,12 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6,<7" },
     { name = "rich", specifier = ">=13.9,<15" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
+    { name = "safetensors", marker = "extra == 'checkpoints'", specifier = ">=0.4" },
+    { name = "torch", marker = "extra == 'checkpoints'", specifier = ">=2.4" },
     { name = "torch", marker = "extra == 'transformers'", specifier = ">=2.4" },
     { name = "transformers", marker = "extra == 'transformers'", specifier = ">=4.45" },
 ]
-provides-extras = ["transformers", "mlx", "s3", "llama-cpp", "dev", "visuals"]
+provides-extras = ["transformers", "mlx", "s3", "llama-cpp", "checkpoints", "dev", "visuals"]
 
 [[package]]
 name = "transformers"

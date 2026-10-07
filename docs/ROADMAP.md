@@ -12,6 +12,16 @@ TraceAI 0.2 implements the local observability foundation and subsequent enginee
 
 ## Validation boundary
 
+Development monitoring now adds installed-model selection in the terminal,
+direct PyTorch/safetensors checkpoint inspection, declared JSONL data and Trainer
+health checks, evidence-linked local reviewer output, configurable progression
+gates, private reports/events, and a training guard. File watches retain their
+latest decision and reevaluate stable changes. The dashboard reads those saved
+decisions. These are implemented paths, with deterministic tests and a real local
+Qwen3-4B MLX reviewer exercised through terminal selection and checkpoint reporting.
+Behavioral evaluation of an arbitrary state dictionary still requires the
+target's architecture, preprocessing, and held-out cases.
+
 The test suite covers deterministic fixtures, storage migration, resume/watch behavior, plugin contracts, and an authenticated loopback worker round trip. A cached Transformers causal LM was used for real logits and hidden-state inspection; the prior local MLX and Transformers generation smoke checks are separate from the synthetic study. CUDA hardware, an external TLS worker, a real S3 bucket, Ollama, and GGUF model execution were unavailable for end-to-end validation here. A synthetic calibration score is not a scientific detector validation.
 
 Before citing a model-behavior result, use independently prepared cases and labels, preregister the measurement, review raw evidence, and reproduce on the exact model checkpoints in the target environment. See [methodology](METHODOLOGY.md).

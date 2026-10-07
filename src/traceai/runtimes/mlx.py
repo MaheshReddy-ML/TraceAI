@@ -42,8 +42,11 @@ class MLXRuntime(ModelRuntime):
             {"role": "user", "content": request.prompt},
         ]
         if getattr(self.tokenizer, "chat_template", None):
+            template_options = (
+                {"enable_thinking": False} if request.response_schema is not None else {}
+            )
             prompt = self.tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
+                messages, tokenize=False, add_generation_prompt=True, **template_options
             )
         else:
             prompt = f"System: {request.system}\nUser: {request.prompt}\nAssistant:"

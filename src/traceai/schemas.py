@@ -118,6 +118,7 @@ class GenerationRequest(StrictModel):
     probe: str
     case_id: str
     checkpoint: str
+    response_schema: dict[str, Any] | None = None
 
 
 class GenerationResult(StrictModel):

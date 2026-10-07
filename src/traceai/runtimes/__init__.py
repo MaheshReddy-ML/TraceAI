@@ -52,9 +52,9 @@ def create_runtime(spec: ModelSpec) -> ModelRuntime:
     raise ConfigurationError(f"Unsupported runtime: {spec.runtime}")
 
 
-def discover_models() -> list[dict[str, str]]:
+def discover_models() -> list[dict[str, str | int | None]]:
     """List local snapshots and Ollama tags without downloading anything."""
-    found: list[dict[str, str]] = []
+    found: list[dict[str, str | int | None]] = []
     cache = Path(
         os.environ.get("HF_HUB_CACHE")
         or Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "hub"
@@ -67,13 +67,19 @@ def discover_models() -> list[dict[str, str]]:
                     continue
                 try:
                     config = json.loads(config_path.read_text(encoding="utf-8"))
+                    if not isinstance(config, dict):
+                        continue
+                    architectures = config.get("architectures", [])
+                    if not isinstance(architectures, list) or not any(
+                        isinstance(name, str) and name.endswith("ForCausalLM")
+                        for name in architectures
+                    ):
+                        continue
+                    weights = list(snapshot.glob("*.safetensors"))
+                    if not weights:
+                        continue
+                    size_bytes = sum(file.stat().st_size for file in weights)
                 except (OSError, ValueError):
-                    continue
-                if not any(
-                    name.endswith("ForCausalLM") for name in config.get("architectures", [])
-                ):
-                    continue
-                if not list(snapshot.glob("*.safetensors")):
                     continue
                 name = repo.name.removeprefix("models--").replace("--", "/")
                 runtime = (
@@ -88,20 +94,22 @@ def discover_models() -> list[dict[str, str]]:
                         "runtime": runtime,
                         "model": name,
                         "path": str(snapshot),
-                        "size_bytes": sum(
-                            file.stat().st_size for file in snapshot.glob("*.safetensors")
-                        ),
+                        "size_bytes": size_bytes,
                     }
                 )
     gguf_dir = Path(os.environ.get("TRACEAI_MODEL_DIR", "")).expanduser()
     if os.environ.get("TRACEAI_MODEL_DIR") and gguf_dir.is_dir():
         for file in sorted(gguf_dir.glob("*.gguf")):
+            try:
+                size_bytes = file.stat().st_size
+            except OSError:
+                continue
             found.append(
                 {
                     "runtime": "llama_cpp",
                     "model": file.stem,
                     "path": str(file.resolve()),
-                    "size_bytes": file.stat().st_size,
+                    "size_bytes": size_bytes,
                 }
             )
     endpoint = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
@@ -116,7 +124,10 @@ def discover_models() -> list[dict[str, str]]:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"{endpoint}/api/tags", timeout=1.5) as response:
                 payload = json.load(response)
-            for item in payload.get("models", []):
+            models = payload.get("models", []) if isinstance(payload, dict) else []
+            if not isinstance(models, list):
+                models = []
+            for item in models:
                 if isinstance(item, dict) and isinstance(item.get("name"), str):
                     found.append(
                         {

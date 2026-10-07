@@ -1,4 +1,5 @@
 .traceai/
+/checkpoints/
 .venv/
 __pycache__/
 *.py[cod]

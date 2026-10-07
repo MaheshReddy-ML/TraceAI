@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from traceai.errors import StorageError
+from traceai.errors import ConfigurationError, StorageError
 from traceai.storage import SQLiteRepository
 
 PAGE = r"""<!doctype html>
@@ -31,12 +31,68 @@ $('probe').addEventListener('change',event=>{selected=event.target.value;render(
 </script></body></html>"""
 
 
-def serve(repository: SQLiteRepository, port: int = 8765) -> None:
-    if not 1 <= port <= 65535:
-        raise ValueError("Port must be between 1 and 65535")
+_MONITOR_STYLE = """
+.monitor-panel{margin-bottom:1.5rem}.monitor-heading{display:flex;justify-content:space-between;gap:1rem;align-items:flex-start;flex-wrap:wrap}.monitor-heading h2{margin-bottom:.25rem}.monitor-heading p{margin:.25rem 0}.monitor-layout{display:grid;grid-template-columns:235px minmax(0,1fr);gap:1.25rem;margin-top:1rem}.monitor-picker label{display:block;font-weight:650;margin-bottom:.4rem}.monitor-picker select{width:100%}.monitor-content{min-width:0;overflow-wrap:anywhere}.monitor-content h3{margin-top:1.25rem}.monitor-content h4{font-size:.95rem;margin:.2rem 0}.monitor-content p{margin:.4rem 0}.monitor-status{border:1px solid var(--line);border-radius:30px;font-size:.82rem;font-weight:750;padding:.25rem .7rem;white-space:nowrap}.status-pass{background:#e4f1e9;color:#14523d}.status-warn{background:#fff0d5;color:#795013}.status-block{background:#fbe7df;color:#97351d}.status-incomplete{background:#ece8f8;color:#593d8a}.monitor-checks{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.3rem 1rem;border:1px solid var(--line);border-radius:8px;padding:.7rem 1rem;font-size:.88rem}.monitor-checks dt{font-weight:650}.monitor-checks dd{margin:0}.monitor-finding{border-left:3px solid var(--line);padding:.1rem 0 .1rem .8rem;margin:.85rem 0}.monitor-finding.severity-critical{border-color:#b6482b}.monitor-finding.severity-warning{border-color:#b27828}.monitor-ref{font-size:.78rem;color:var(--muted);overflow-wrap:anywhere}.monitor-state{min-height:1.3rem;margin-bottom:0}.monitor-raw pre{max-height:24rem;overflow:auto}.monitor-panel button:focus-visible,.monitor-panel select:focus-visible,.monitor-panel summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.monitor-panel button:disabled{opacity:.65;cursor:wait}@media(max-width:700px){.monitor-layout{grid-template-columns:minmax(0,1fr)}.monitor-picker{border-bottom:1px solid var(--line);padding-bottom:.8rem}.monitor-heading button{min-height:44px}.monitor-picker select{min-height:44px}}
+"""
+
+_MONITOR_PANEL = """
+<section class="panel monitor-panel" aria-labelledby="monitor-title">
+  <div class="monitor-heading"><div><h2 id="monitor-title">Development monitor</h2><p class="small">Saved policy decisions, artifact checks, and reviewer hypotheses.</p></div><button id="monitor-refresh" type="button">Refresh reports</button></div>
+  <p class="small">This view reads saved reports. Refresh to check for new results. A hold must be honored by your CI or training integration.</p>
+  <div class="monitor-layout"><div class="monitor-picker"><label for="monitor-select">Monitoring report</label><select id="monitor-select" disabled><option>Loading reports…</option></select><p id="monitor-state" class="small monitor-state" role="status" aria-live="polite"></p></div><div id="monitor-content" class="monitor-content"><p class="small">Loading saved monitoring reports…</p></div></div>
+</section>
+"""
+
+_MONITOR_SCRIPT = r"""
+let monitorSelection=null,monitorLoad=0;
+function monitorFinding(parent,item,isReview){const article=document.createElement('article');article.className='monitor-finding severity-'+item.severity;addText(article,'h4',`[${item.severity}] ${isReview?item.title:item.summary}`);addText(article,'p',item.recommendation);addText(article,'p','Evidence: '+((item.evidence_ids||[]).join(', ')||'execution status')).className='monitor-ref';parent.append(article)}
+function renderMonitor(report){const root=$('monitor-content');clear(root);const heading=document.createElement('div');heading.className='row';addText(heading,'h3',report.name).style.margin='0';const badge=addText(heading,'span',`${report.decision.status.toUpperCase()} · ${report.decision.action.toUpperCase()}`);badge.className='monitor-status status-'+report.decision.status;root.append(heading);addText(root,'p',`Saved ${new Date(report.finished_at).toLocaleString()} · ${report.id}`).className='small';if(report.metadata.synthetic_behavior)addText(root,'p','Synthetic target behavior · pipeline demonstration only.').className='notice';const checks=document.createElement('dl');checks.className='monitor-checks';for(const [name,status] of Object.entries(report.checks)){addText(checks,'dt',name);addText(checks,'dd',status)}root.append(checks);addText(root,'h3','Decision reasons');const reasons=document.createElement('ul');for(const reason of report.decision.reasons)addText(reasons,'li',reason);root.append(reasons);if(report.errors.length){const errorBox=document.createElement('div');errorBox.className='notice';addText(errorBox,'strong','Checks could not complete');for(const error of report.errors)addText(errorBox,'p',error);root.append(errorBox)}addText(root,'h3','Deterministic findings');if(!report.findings.length)addText(root,'p','No deterministic findings were recorded.').className='small';for(const item of report.findings)monitorFinding(root,item,false);addText(root,'h3','Reviewer hypotheses');const review=report.review;const model=review.metadata.runtime?` · ${review.metadata.runtime}/${review.metadata.model}`:'';addText(root,'p',`Reviewer status: ${review.status}${model}`).className='small';if(review.metadata.synthetic)addText(root,'p','Synthetic reviewer · no real model analysis.').className='notice';addText(root,'p',review.summary||review.error||'No reviewer summary is available.');if(review.error&&review.summary)addText(root,'p',review.error);addText(root,'p','Model recommendations are advisory and do not establish causes.').className='small';for(const item of review.findings)monitorFinding(root,item,true);if(review.metadata.included_record_count!==undefined)addText(root,'p',`Reviewer input: ${review.metadata.included_record_count} of ${review.metadata.input_record_count} records · ${review.metadata.omitted_record_count} omitted · ${review.metadata.truncated_record_count} truncated.`).className='small';const provenance=document.createElement('details');addText(provenance,'summary','Review input limits and provenance');addText(provenance,'pre',JSON.stringify(review.metadata,null,2));root.append(provenance);const limits=document.createElement('details');addText(limits,'summary','Scope and limitations');const list=document.createElement('ul');for(const item of report.limitations)addText(list,'li',item);limits.append(list);root.append(limits);const raw=document.createElement('details');raw.className='monitor-raw';addText(raw,'summary','Raw reviewer input and response (may contain private data)');const rawBody=document.createElement('div');addText(rawBody,'p','Raw text is loaded only when you open this section.').className='small';raw.append(rawBody);let rawLoaded=false;raw.addEventListener('toggle',async()=>{if(!raw.open||rawLoaded)return;rawLoaded=true;clear(rawBody);addText(rawBody,'p','Loading saved raw text…').className='small';try{const response=await fetch('/api/monitor/'+encodeURIComponent(report.id)+'?include_raw=1',{cache:'no-store'});if(!response.ok)throw Error('Unable to load saved reviewer text');const saved=await response.json();if(!raw.isConnected)return;clear(rawBody);for(const [label,key] of [['Reviewer system instruction','system'],['Reviewer input','prompt'],['Reviewer response','raw_output']]){addText(rawBody,'h4',label);addText(rawBody,'pre',saved.review[key]||'(No saved text)')}}catch(error){rawBody.textContent=error.message;rawLoaded=false}});root.append(raw)}
+async function openMonitor(id){const request=++monitorLoad;monitorSelection=id;$('monitor-state').textContent='Loading saved report…';try{const response=await fetch('/api/monitor/'+encodeURIComponent(id),{cache:'no-store'});if(!response.ok)throw Error('Unable to load saved monitoring report');const report=await response.json();if(request!==monitorLoad)return;renderMonitor(report);$('monitor-state').textContent='Saved report loaded.'}catch(error){if(request!==monitorLoad)return;clear($('monitor-content'));addText($('monitor-content'),'p',error.message);$('monitor-state').textContent='Report unavailable.'}}
+async function refreshMonitors(){const button=$('monitor-refresh');button.disabled=true;$('monitor-state').textContent='Reading saved reports…';try{const response=await fetch('/api/monitor',{cache:'no-store'});if(!response.ok)throw Error('Unable to read monitoring reports');const reports=await response.json();const select=$('monitor-select');clear(select);select.disabled=!reports.length;if(!reports.length){monitorLoad++;monitorSelection=null;addText(select,'option','No reports yet');clear($('monitor-content'));addText($('monitor-content'),'p','No monitoring reports yet. Run traceai monitor init, then traceai monitor run monitor.yaml.').className='small';$('monitor-state').textContent='No saved reports.';return}for(const item of reports){const option=addText(select,'option',`${item.status.toUpperCase()} · ${item.name} · ${new Date(item.finished_at).toLocaleString()}`);option.value=item.id}const id=reports.some(item=>item.id===monitorSelection)?monitorSelection:reports[0].id;select.value=id;await openMonitor(id)}catch(error){$('monitor-state').textContent=error.message}finally{button.disabled=false}}
+$('monitor-select').addEventListener('change',event=>openMonitor(event.target.value));$('monitor-refresh').addEventListener('click',refreshMonitors);refreshMonitors();
+"""
+
+PAGE = (
+    PAGE.replace("</style>", _MONITOR_STYLE + "</style>", 1)
+    .replace("<main>", "<main>" + _MONITOR_PANEL, 1)
+    .replace("</script>", _MONITOR_SCRIPT + "</script>", 1)
+)
+
+
+def create_dashboard_server(repository: SQLiteRepository, port: int = 8765) -> ThreadingHTTPServer:
+    """Create a loopback read-only server; port zero is useful for embedded tests."""
+    if not 0 <= port <= 65535:
+        raise ValueError("Port must be between 0 and 65535")
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            parsed = urlsplit(self.path)
+            if parsed.path == "/api/monitor":
+                from traceai.monitoring import list_monitor_reports
+
+                try:
+                    reports = list_monitor_reports(repository.project_dir)
+                except (ConfigurationError, StorageError):
+                    self.send_error(500, "Saved monitoring reports cannot be read")
+                    return
+                self._send(json.dumps(reports).encode(), "application/json")
+                return
+            if parsed.path.startswith("/api/monitor/"):
+                from traceai.monitoring import read_monitor_report
+
+                report_id = unquote(parsed.path.removeprefix("/api/monitor/"))
+                try:
+                    report = read_monitor_report(repository.project_dir, report_id)
+                except ConfigurationError:
+                    self.send_error(400, "Invalid monitoring report ID")
+                    return
+                except StorageError:
+                    self.send_error(404, "Saved monitoring report not found")
+                    return
+                include_raw = parse_qs(parsed.query).get("include_raw") == ["1"]
+                exclude = None if include_raw else {"review": {"prompt", "system", "raw_output"}}
+                self._send(report.model_dump_json(exclude=exclude).encode(), "application/json")
+                return
             if self.path == "/":
                 self._send(PAGE.encode(), "text/html; charset=utf-8")
             elif self.path == "/api/experiments":
@@ -77,7 +133,13 @@ def serve(repository: SQLiteRepository, port: int = 8765) -> None:
             self.end_headers()
             self.wfile.write(body)
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def serve(repository: SQLiteRepository, port: int = 8765) -> None:
+    if not 1 <= port <= 65535:
+        raise ValueError("Port must be between 1 and 65535")
+    server = create_dashboard_server(repository, port)
     print(f"TraceAI dashboard: http://127.0.0.1:{port}")
     try:
         server.serve_forever()

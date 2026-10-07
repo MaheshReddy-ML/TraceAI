@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import json
 import logging
 import platform
 import subprocess
@@ -31,6 +32,106 @@ from traceai.trajectory import TrajectoryAnalyzer, clustered_bootstrap_interval,
 from traceai.version import __version__
 
 log = logging.getLogger(__name__)
+
+
+def model_artifact_fingerprint(path: Path, *, require_weights: bool = False) -> str | None:
+    """Identify local artifacts without loading weights or following external links.
+
+    Small configuration/tokenizer/Trainer sidecars are content-hashed. Weight files
+    use size, timestamps, and inode metadata, not full weight-content hashes. None
+    means missing, incomplete, changing, or unsafe artifacts, not a valid identity.
+    """
+    try:
+        root = path.expanduser().resolve()
+        if root.is_file():
+            if require_weights or root.suffix.lower() != ".gguf":
+                return None
+            stat = root.stat()
+            if not stat.st_size:
+                return None
+            return hashlib.sha256(
+                f"{root.name}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_ino}".encode()
+            ).hexdigest()
+        if not root.is_dir():
+            return None
+        files = sorted(root.iterdir(), key=lambda item: item.name)
+        weights = [file for file in files if file.suffix.lower() in {".safetensors", ".bin"}]
+        if require_weights and (not (root / "config.json").is_file() or not weights):
+            return None
+        sidecars = [
+            file
+            for file in files
+            if file.suffix.lower()
+            in {".json", ".yaml", ".yml", ".txt", ".model", ".tiktoken", ".jinja"}
+            or file.name.startswith(("tokenizer", "vocab", "merges"))
+        ]
+        digest = hashlib.sha256()
+        for file in sorted(set(weights + sidecars), key=lambda item: item.name):
+            resolved = file.resolve()
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                return None
+            before = resolved.stat()
+            digest.update(f"{file.name}:{resolved.relative_to(root)}:".encode())
+            if file in weights:
+                if not before.st_size:
+                    return None
+                digest.update(
+                    f"{before.st_size}:{before.st_mtime_ns}:{before.st_ctime_ns}:{before.st_ino}".encode()
+                )
+            else:
+                if before.st_size > 64 * 1024 * 1024:
+                    return None
+                raw = resolved.read_bytes()
+                digest.update(raw)
+                if file.name.endswith(".index.json"):
+                    index = json.loads(raw)
+                    required = set(index["weight_map"].values())
+                    if not required:
+                        return None
+                    for filename in required:
+                        if not isinstance(filename, str):
+                            return None
+                        member = root / filename
+                        if (
+                            Path(filename).is_absolute()
+                            or ".." in Path(filename).parts
+                            or not member.resolve().is_relative_to(root)
+                            or member not in weights
+                            or not member.is_file()
+                        ):
+                            return None
+            after = resolved.stat()
+            # Reading may update atime; compare only artifact identity metadata.
+            identity_fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+            if (
+                any(getattr(before, field) != getattr(after, field) for field in identity_fields)
+                or file.resolve() != resolved
+            ):
+                return None
+        if sorted(item.name for item in root.iterdir()) != [file.name for file in files]:
+            return None
+        return digest.hexdigest()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        # A producer can rename/remove files at any point during discovery.
+        return None
+
+
+def checkpoint_artifact_fingerprints(config: ExperimentConfig) -> dict[str, str | None]:
+    return {
+        checkpoint.id: model_artifact_fingerprint(Path(checkpoint.model or config.target.model))
+        for checkpoint in config.checkpoints
+    }
+
+
+def _model_config_hash(model: str) -> str | None:
+    try:
+        root = Path(model).expanduser().resolve()
+        config_file = root / "config.json"
+        if config_file.is_file() and config_file.resolve().is_relative_to(root):
+            return hashlib.sha256(config_file.read_bytes()).hexdigest()
+    except (OSError, RuntimeError):
+        pass
+    return None
 
 
 def environment_record(config: ExperimentConfig, cwd: Path) -> dict:
@@ -62,17 +163,11 @@ def environment_record(config: ExperimentConfig, cwd: Path) -> dict:
             dependencies[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
             pass
-    model_path = Path(config.target.model).expanduser()
-    model_config_hash = None
-    if model_path.is_dir() and (model_path / "config.json").is_file():
-        model_config_hash = hashlib.sha256((model_path / "config.json").read_bytes()).hexdigest()
-    checkpoint_config_hashes = {}
-    for checkpoint in config.checkpoints:
-        path = Path(checkpoint.model or config.target.model).expanduser()
-        config_file = path / "config.json"
-        checkpoint_config_hashes[checkpoint.id] = (
-            hashlib.sha256(config_file.read_bytes()).hexdigest() if config_file.is_file() else None
-        )
+    model_config_hash = _model_config_hash(config.target.model)
+    checkpoint_config_hashes = {
+        checkpoint.id: _model_config_hash(checkpoint.model or config.target.model)
+        for checkpoint in config.checkpoints
+    }
     package_dir = Path(__file__).parent
     source_digest = hashlib.sha256()
     for source in sorted(package_dir.rglob("*.py")):
@@ -89,6 +184,8 @@ def environment_record(config: ExperimentConfig, cwd: Path) -> dict:
         "dependencies": dependencies,
         "model_config_sha256": model_config_hash,
         "checkpoint_config_sha256": checkpoint_config_hashes,
+        "checkpoint_artifact_fingerprints": checkpoint_artifact_fingerprints(config),
+        "artifact_identity_method": "sidecar_sha256_and_weight_metadata_not_full_weight_hashes",
         "seed": config.seed,
         "config_sha256": hashlib.sha256(config.model_dump_json().encode()).hexdigest(),
         "probe_versions": {name: get_probe(name).version for name in config.probes},
@@ -133,12 +230,18 @@ class Experiment:
         return cls(load_config(path), project_dir or path.parent / ".traceai")
 
     def run(
-        self, progress=None, resume_id: str | None = None, append_checkpoints: bool = False
+        self,
+        progress=None,
+        resume_id: str | None = None,
+        append_checkpoints: bool = False,
+        on_started=None,
     ) -> str:
         with project_run_lock(self.project_dir):
-            return self._run_unlocked(progress, resume_id, append_checkpoints)
+            return self._run_unlocked(progress, resume_id, append_checkpoints, on_started)
 
-    def _run_unlocked(self, progress, resume_id: str | None, append_checkpoints: bool) -> str:
+    def _run_unlocked(
+        self, progress, resume_id: str | None, append_checkpoints: bool, on_started=None
+    ) -> str:
         experiment_id = resume_id or str(uuid.uuid4())
         self.id = experiment_id
         if resume_id:
@@ -165,6 +268,27 @@ class Experiment:
             environment = existing["environment"]
             if self.dataset_hash != environment.get("dataset_sha256"):
                 raise ConfigurationError("Dataset contents changed since the original run")
+            artifacts = checkpoint_artifact_fingerprints(self.config)
+            saved_artifacts = environment.get("checkpoint_artifact_fingerprints", {})
+            for checkpoint_id, fingerprint in saved_artifacts.items():
+                if artifacts.get(checkpoint_id) != fingerprint:
+                    raise ConfigurationError(
+                        f"Checkpoint {checkpoint_id} artifacts changed since the original run"
+                    )
+            # Older records have no weight identity; still enforce their saved config hash.
+            if not saved_artifacts:
+                for checkpoint in saved_config.checkpoints:
+                    current_hash = _model_config_hash(checkpoint.model or saved_config.target.model)
+                    if current_hash != environment.get("checkpoint_config_sha256", {}).get(
+                        checkpoint.id
+                    ):
+                        raise ConfigurationError(
+                            f"Checkpoint {checkpoint.id} configuration changed since the original run"
+                        )
+            environment["checkpoint_artifact_fingerprints"] = artifacts
+            environment["artifact_identity_method"] = (
+                "sidecar_sha256_and_weight_metadata_not_full_weight_hashes"
+            )
             if changed:
                 self.repository.update_config(experiment_id, self.config)
             if changed:
@@ -180,6 +304,7 @@ class Experiment:
             completed = self.repository.completed_checkpoints(
                 experiment_id, len(self.config.probes)
             )
+            self.repository.update_environment(experiment_id, environment)
             self.repository.resume(experiment_id)
         else:
             environment = environment_record(self.config, Path.cwd())
@@ -192,6 +317,8 @@ class Experiment:
         runtime = None
         loaded_model: str | None = None
         try:
+            if on_started:
+                on_started(experiment_id)
             if self.config.dataset:
                 archive = self.project_dir / "experiments" / experiment_id
                 archive.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -214,6 +341,13 @@ class Experiment:
                         progress(f"checkpoint {checkpoint.id}: already complete, skipped")
                     continue
                 model = checkpoint.model or self.config.target.model
+                expected_fingerprint = environment["checkpoint_artifact_fingerprints"][
+                    checkpoint.id
+                ]
+                if model_artifact_fingerprint(Path(model)) != expected_fingerprint:
+                    raise ConfigurationError(
+                        f"Checkpoint {checkpoint.id} artifacts changed before evaluation"
+                    )
                 if self.config.max_model_size_gb and self.config.target.runtime in {
                     "mlx",
                     "transformers",
@@ -358,6 +492,10 @@ class Experiment:
                         progress(
                             f"  {probe_name}: {failures / count:.2f} failure rate from {count} cases"
                         )
+                if model_artifact_fingerprint(Path(model)) != expected_fingerprint:
+                    raise ConfigurationError(
+                        f"Checkpoint {checkpoint.id} artifacts changed while evaluating; results were not saved"
+                    )
                 self.repository.add_checkpoint(checkpoint_observations, checkpoint_evidence)
                 if progress:
                     progress(f"checkpoint complete: {checkpoint.id}")

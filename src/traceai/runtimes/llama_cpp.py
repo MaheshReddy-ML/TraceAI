@@ -22,7 +22,7 @@ class LlamaCppRuntime(ModelRuntime):
                 "Install GGUF support: pip install 'traceai-local[llama_cpp]'"
             ) from exc
         try:
-            self.model = Llama(model_path=str(path), n_ctx=2048, verbose=False)
+            self.model = Llama(model_path=str(path), n_ctx=4096, verbose=False)
         except Exception as exc:
             raise ModelNotFoundError(f"Cannot load GGUF model {path}: {exc}") from exc
 

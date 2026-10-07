@@ -3,8 +3,8 @@
 Use Python 3.12+ and a local environment:
 
 ```bash
-uv sync --python 3.12 --extra dev
-uv run --extra dev pytest -q
+uv sync --python 3.12 --extra dev --extra checkpoints
+uv run --extra dev --extra checkpoints pytest -q
 uv run --extra dev ruff check src tests
 uv run --extra dev ruff format --check src tests
 ```

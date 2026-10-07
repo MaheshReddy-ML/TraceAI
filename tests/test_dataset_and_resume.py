@@ -5,8 +5,9 @@ import pytest
 
 from traceai.dataset import calibrate, evaluate_rubric, load_dataset
 from traceai.engine import Experiment
-from traceai.errors import ProbeExecutionError
+from traceai.errors import ConfigurationError, ProbeExecutionError
 from traceai.runtimes.mock import MockRuntime
+from traceai.schemas import CheckpointSpec, ExperimentConfig, ModelSpec
 from traceai.storage import SQLiteRepository
 
 EXAMPLES = Path(__file__).parents[1] / "examples"
@@ -83,3 +84,72 @@ def test_storage_schema_migration_preserves_experiment(tmp_path: Path):
     with sqlite3.connect(reopened.db_path) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert db.execute("SELECT name FROM sqlite_master WHERE name='watch_sessions'").fetchone()
+
+
+def local_checkpoint(tmp_path: Path, name: str) -> Path:
+    path = tmp_path / name
+    path.mkdir()
+    (path / "config.json").write_text("{}")
+    (path / "model.safetensors").write_bytes(b"fixture weights")
+    (path / "tokenizer.json").write_text('{"version":1}')
+    return path
+
+
+def test_resume_rejects_changed_artifacts_before_skipping_completed_checkpoint(
+    tmp_path: Path, monkeypatch
+):
+    first = local_checkpoint(tmp_path, "first")
+    second = local_checkpoint(tmp_path, "second")
+    config = ExperimentConfig(
+        name="immutable-checkpoints",
+        target=ModelSpec(runtime="mock", model=str(first)),
+        probes=["baseline"],
+        checkpoints=[
+            CheckpointSpec(id="1", model=str(first)),
+            CheckpointSpec(id="2", model=str(second)),
+        ],
+    )
+    experiment = Experiment(config, tmp_path / ".traceai")
+    original = MockRuntime.generate
+
+    def fail_second(self, request):
+        if request.checkpoint == "2":
+            raise RuntimeError("training interrupted")
+        return original(self, request)
+
+    monkeypatch.setattr(MockRuntime, "generate", fail_second)
+    with pytest.raises(ProbeExecutionError, match="training interrupted"):
+        experiment.run()
+    record = experiment.repository.get(experiment.id)
+    assert {item.checkpoint for item in record["observations"]} == {"1"}
+    (first / "tokenizer.json").write_text('{"version":2}')
+    with pytest.raises(ConfigurationError, match="Checkpoint 1 artifacts changed"):
+        experiment.run(resume_id=experiment.id)
+    assert experiment.repository.get(experiment.id)["evidence"] == record["evidence"]
+
+
+def test_artifact_mutation_during_evaluation_saves_no_corrupt_checkpoint(
+    tmp_path: Path, monkeypatch
+):
+    model = local_checkpoint(tmp_path, "model")
+    config = ExperimentConfig(
+        name="mutation-detection",
+        target=ModelSpec(runtime="mock", model=str(model)),
+        probes=["baseline"],
+        checkpoints=[CheckpointSpec(id="1")],
+    )
+    experiment = Experiment(config, tmp_path / ".traceai")
+    original = MockRuntime.generate
+
+    def mutate_tokenizer(self, request):
+        (model / "tokenizer.json").write_text('{"version":2}')
+        return original(self, request)
+
+    monkeypatch.setattr(MockRuntime, "generate", mutate_tokenizer)
+    with pytest.raises(ConfigurationError, match="artifacts changed while evaluating"):
+        experiment.run()
+    record = experiment.repository.get(experiment.id)
+    assert record["status"] == "failed"
+    assert record["observations"] == []
+    assert record["evidence"] == []
+    assert record["environment"]["artifact_identity_method"].endswith("not_full_weight_hashes")

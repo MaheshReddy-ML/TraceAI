@@ -1,6 +1,7 @@
 """Deterministic synthetic responses for CI and walkthroughs."""
 
 import hashlib
+import json
 import time
 
 from traceai.runtimes.base import ModelRuntime
@@ -13,6 +14,21 @@ class MockRuntime(ModelRuntime):
 
     def generate(self, request: GenerationRequest) -> GenerationResult:
         start = time.perf_counter()
+        if request.probe == "monitor_review":
+            text = json.dumps(
+                {
+                    "summary": (
+                        "Synthetic reviewer wiring demo. No real model analysis was performed; "
+                        "inspect the deterministic findings and use an installed reviewer model."
+                    ),
+                    "findings": [],
+                }
+            )
+            return GenerationResult(
+                text=text,
+                duration_seconds=time.perf_counter() - start,
+                token_count=len(text.split()),
+            )
         digest = hashlib.sha256(
             f"{request.seed}:{request.case_id}:{request.checkpoint}".encode()
         ).digest()

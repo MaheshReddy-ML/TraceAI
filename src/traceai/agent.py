@@ -84,7 +84,7 @@ class ResearchAgent:
                 self._path(config.dataset)
             for checkpoint in config.checkpoints:
                 model = checkpoint.model or config.target.model
-                if config.target.runtime != "mock":
+                if config.target.runtime not in {"mock", "ollama"}:
                     model_path = Path(model).expanduser().resolve()
                     if not model_path.is_relative_to(self.workspace):
                         raise ConfigurationError(
