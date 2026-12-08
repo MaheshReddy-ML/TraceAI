@@ -1,6 +1,6 @@
 # ◈ TraceAI
 
-**Trace how AI models learn, behave, and change.**
+**Compare local language-model checkpoints and inspect the evidence behind behavior changes.**
 
 <picture>
   <source media="(max-width: 640px)" srcset="assets/traceai-cover-mobile-v2.jpg">
@@ -68,12 +68,13 @@ An aggregate score says little about **when** a behavior changed or **which case
 
 ## Quick start
 
-Python 3.12+ is required. From this repository's `TraceAI` directory:
+Use Python 3.12 or newer and [uv](https://docs.astral.sh/uv/getting-started/installation/). The guided example compares four synthetic checkpoints, then saves 48 case-level evidence records across two probes.
 
 ```bash
+git clone https://github.com/MaheshReddy-ML/TraceAI.git
+cd TraceAI
 uv sync --python 3.12 --extra dev
 uv run traceai doctor
-uv run traceai models
 uv run traceai experiment run examples/controlled-study.yaml
 ```
 
@@ -223,6 +224,16 @@ Validate it with `traceai config validate study.yaml` and run it with `traceai e
 
 ## How it works
 
+```mermaid
+flowchart LR
+    Q[Versioned cases and seeds] --> R[Run each checkpoint]
+    M[Local model or mock fixture] --> R
+    R --> V[Deterministic rubric]
+    V --> C[Compare per-checkpoint results]
+    R --> E[Store raw case evidence]
+    E --> C
+```
+
 <picture>
   <source media="(max-width: 640px)" srcset="assets/traceai-pipeline-mobile.svg">
   <img src="assets/traceai-pipeline.svg" alt="TraceAI evidence chain: design a versioned study, execute local checkpoints, measure raw responses using deterministic rules, trace failure rates with bootstrap intervals, then inspect and export evidence." width="1400">
@@ -297,5 +308,7 @@ TraceAI/
 ```
 
 Licensed under [Apache-2.0](LICENSE). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+[Social preview](assets/social-preview.png)
 
 The README covers use original generated instrument artwork with text composed separately for clarity. The charts and animation are generated from the bundled synthetic study. Regenerate the composed assets with `uv run --extra visuals python scripts/render_readme_assets.py`.
